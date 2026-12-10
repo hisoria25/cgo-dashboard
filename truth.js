@@ -207,6 +207,8 @@
     celsior:      'CM002',
     lavouria:     'CM078',
     lidlux:       'CM066',
+    wimpernwunder: 'LV001',
+    lungenklar:   'LV002',
     velmira:      'CM081',
     atemfrei:     'CM074'
   };
@@ -214,8 +216,8 @@
   function cmOf(name) {
     var VE = (typeof globalThis !== 'undefined' && globalThis.VerdictEngine) || root.VerdictEngine;
     if (VE && VE.cmCode) return VE.cmCode(name);
-    var m = String(name || '').match(/\bCM0*(\d{1,5})\b/i);
-    return m ? 'CM' + m[1].padStart(3, '0') : null;
+    var m = String(name || '').match(/\b(CM|LV)0*(\d{1,5})\b/i);
+    return m ? m[1].toUpperCase() + m[2].padStart(3, '0') : null;
   }
 
   /* The CM code a Shopify product belongs to, by its head token. */

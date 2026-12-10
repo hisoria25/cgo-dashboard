@@ -416,13 +416,13 @@
     return meaningful[meaningful.length - 1] || parts[0] || name;
   }
 
-  /** The CM code in a campaign name, if there is one. This is the join key
+  /** The product code (CM... for the old range, LV... for Lenvora products) in a campaign name, if there is one. This is the join key
       between Meta campaigns, ClickUp tasks and Shopify products. CM063 is
       written both "CM063" and "CM0063" in ClickUp, so leading zeros after
       the prefix are normalised away. */
   function cmCode(name) {
-    const m = String(name || '').match(/\bCM0*(\d{1,5})\b/i);
-    return m ? 'CM' + m[1].padStart(3, '0') : null;
+    const m = String(name || '').match(/\b(CM|LV)0*(\d{1,5})\b/i);
+    return m ? m[1].toUpperCase() + m[2].padStart(3, '0') : null;
   }
 
   /* ------------------------------------------------------------------
