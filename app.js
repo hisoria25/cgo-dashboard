@@ -527,6 +527,7 @@ function setActiveAccount(id) {
   State.truth = null;          // another account's order book is not this one's
   State.truthStatus = null; State.adOrders = null;
   State.truthMatch = null;
+  State.range = null;          // a custom span picked on another account does not carry over
   loadEconomics();             // this account's margins, not the last one's
   renderAccountTabs();
   loadData();
@@ -1075,9 +1076,12 @@ function buildFromApi({ campaigns, adsets, judged, history, adInsights, adsMeta,
   const adsetBudget = {};
   const learningByCampaign = {};
   const adsetCount = {};
+  const liveAdsetCount = {};   // ad sets actually delivering — the budget floor is per live ad set
   (adsets || []).forEach(s => {
     if ((s.effective_status || '').toUpperCase() === 'DELETED') return;
     adsetCount[s.campaign_id] = (adsetCount[s.campaign_id] || 0) + 1;
+    if (['ACTIVE', 'WITH_ISSUES'].includes((s.effective_status || '').toUpperCase()))
+      liveAdsetCount[s.campaign_id] = (liveAdsetCount[s.campaign_id] || 0) + 1;
     const b = s.daily_budget ? parseFloat(s.daily_budget) / 100 : 0;
     if (b) adsetBudget[s.campaign_id] = (adsetBudget[s.campaign_id] || 0) + b;
     const stage = s.learning_stage_info && s.learning_stage_info.status;
@@ -1163,6 +1167,7 @@ function buildFromApi({ campaigns, adsets, judged, history, adInsights, adsMeta,
       ctr: parseFloat(j.inline_link_click_ctr) || 0,
       cpc: parseFloat(j.cost_per_inline_link_click) || 0,
       cpm: parseFloat(j.cpm) || 0,
+      adsetCount: liveAdsetCount[c.id] || adsetCount[c.id] || 1,
       // Streaks judge closed days only — never the day still in progress.
       history: daily
     };

@@ -54,14 +54,67 @@
       pct: 40,                              // "DESCALE WITH 40%"
       hardDescalePct: 60,                   // "if it's SUPER unprofitable"
       superUnprofitableRatio: 0.5,          // ROAS below 50% of BER
-      killAfterUnprofitableDays: 2          // "unprofitable 2 days in a row"
+      killAfterUnprofitableDays: 2,         // "unprofitable 2 days in a row"
+
+      /* THE LOOK-BACK. Added after the EcomLiberty SOP, which says it in one
+         line: "use a 3-7 day look-back (not a single bad day) to avoid
+         reacting to noise."
+
+         Until now one unprofitable day cut the budget 40%. That is the same
+         mistake that had me recommending a pause on an ad that went on to
+         return 4x three days later — judging a campaign on a window too
+         narrow to hold its variance. A single day on €90 of spend is five
+         or six purchases. Five purchases is not a trend.
+
+         So the day no longer cuts on its own. The trailing window decides,
+         and when the window still clears break-even the verdict is HOLD. */
+      lookbackDays: 3,
+      lookbackMinDays: 2,                   // fewer closed days than this ⇒ no window, fall through
+
+      /* How loud one day is allowed to be inside the window, as a multiple
+         of the median day's spend. At 2, a day can carry twice the weight of
+         a normal day and no more — enough that a genuinely busy day still
+         counts for more, not enough that one runaway budget decides the
+         verdict on its own. Set this to Infinity to pool with no cap. */
+      dayWeightCap: 2,
+
+      /* THE DEAD ZONE, in % below break-even.
+
+         Celsior came up for a 40% cut on a window of 1.54 against a
+         break-even of 1.55 — six tenths of one percent under. One extra
+         order would have flipped it the other way. A 40% budget cut is a
+         large, destabilising move; "almost exactly break-even" is not
+         evidence for it, it is evidence that the campaign is sitting on the
+         line and the next few days will say which side it falls.
+
+         So inside this band the answer is HOLD and watch. Below it, the
+         decline is bigger than the noise and the cut stands. */
+      holdBandPct: 10
     },
+    /* Budget floor. Descaling a loaded campaign by 40% does not just lower
+       the number — it starves every ad set under it at once, and ad sets that
+       drop below roughly €25/day stop gathering enough conversions to stay
+       optimised. The SOP's instruction is to trim or consolidate ad sets
+       BEFORE cutting spend. The engine cannot do that for him, so it warns,
+       and it refuses to draw a budget that breaks the floor. */
+    budgetFloor: {
+      loadedBudget: 150,   // €/day — above this, a hard cut destabilises delivery
+      perAdset: 25         // €/day each live ad set needs to keep learning
+    },
+
     weekend: {
       // "ROAS = 3+, Budget x5 | ROAS = 5+, Budget x10"
       surf: [
         { minRoas: 5, multiplier: 10 },
         { minRoas: 3, multiplier: 5 }
       ],
+      /* What counts as "this was surfed", read from the spend. A surf is a
+         ×5 or ×10 move, so 1.5× is a generous floor that still excludes an
+         ordinary busy weekend. */
+      scaleUpRatio: 1.5,
+      scaleUpRecentDays: 2,   // Sat + Sun
+      scaleUpBaseDays: 5,     // the working week before them
+      scaleUpMinDays: 5,      // below this there is no baseline to compare to
       // Sunday night pull-back
       sundayNight: [
         { minRoas: 5, descalePct: 30 },
@@ -634,7 +687,16 @@
     // Only winners get pulled back — they are the ones that were scaled up
     // over the weekend. A loser on Sunday night is still a loser, and falls
     // through to the normal kill / descale rules below.
-    if (ctx.isSunday && win === 'midnight' && profitable) {
+    /* "Always pull back Sunday night" exists to undo the weekend surf. A
+       campaign nobody scaled up has nothing to undo — cutting it 30–40% just
+       because it is Sunday punishes a winner (18 Oct: Velmira and LidLux).
+       Surfed = the action log says so, or the spend jumped over the weekend
+       (a surf applied by hand in Ads Manager never reaches the log). */
+    const surfed = c.surfedRecently || weekendScaleUp(c.history);
+    if (ctx.isSunday && win === 'midnight' && profitable && !surfed) {
+      notes.push('Sunday night, but this campaign was not scaled up this weekend, so there is nothing to pull back. Normal rules apply.');
+    }
+    if (ctx.isSunday && win === 'midnight' && profitable && surfed) {
       const tier = RULES.weekend.sundayNight.find(t => c.roas >= t.minRoas);
       return build('DESCALE', c, {
         headline: `Sunday pull-back −${tier.descalePct}%`,
@@ -644,7 +706,7 @@
           'Always scale back Sunday night — Monday brings a hard dip.'
         ],
         rule: `Sunday night ROAS ${tier.minRoas === 0 ? '<3' : tier.minRoas + '+'} → descale ${tier.descalePct}%`
-      }, f, margin, ber, c.surfedRecently ? [] : ['No weekend scale-up recorded for this one — if you never raised its budget this weekend, leave it alone.'], ctx);
+      }, f, margin, ber, c.surfedRecently ? [] : ['Read as surfed from the spend: the last two days ran well above the week before.'], ctx);
     }
 
     /* ================= MORNING READ (≈11:00) =========================
@@ -803,6 +865,14 @@
        ================================================================= */
     if (profitable) {
       const tier = RULES.scale.tiers.find(t => margin > t.minMargin) || RULES.scale.tiers[RULES.scale.tiers.length - 1];
+
+      /* The look-back cuts both ways: a good day on top of a bad week is the
+         mirror of a bad day on a good week. It does not move the budget — a
+         profitable day is not grounds for a cut — but it is said out loud. */
+      const back = trailingRoas(c.history, RULES.descale.lookbackDays);
+      if (back && back.days >= RULES.descale.lookbackMinDays && back.roas < ber) {
+        notes.push(`Careful — the day is green but the week is not. The last ${back.days} closed days pooled are ROAS ${back.roas.toFixed(2)} against break-even ${ber.toFixed(2)}, on ${money(back.spend, ctx.currency)} of spend. Yesterday alone looks profitable. Do not read that as recovery off one day: if the window is still under break-even tomorrow, this is a relaunch candidate, not a scale.`);
+      }
       if (ctx.learning && tier.pct > RULES.learning.safeBudgetChangePct) {
         notes.push(`Still in learning. A +${tier.pct}% change counts as a significant edit and restarts it — +${RULES.learning.safeBudgetChangePct}% (${money(c.budget * 1.2, ctx.currency)}) stays under the threshold if you would rather protect the learning it has already done.`);
       } else if (ctx.learning && tier.pct > 0) {
@@ -865,37 +935,95 @@
       }, f, margin, ber, notes.concat(unverifiedCutNote), ctx);
     }
 
-    /* Cutting needs a reasonable sample, not proof. Below break-even means
-       money is leaving now, so waiting for statistical certainty is itself
-       expensive — but three orders is not a sample. Zero orders never
-       blocks a cut: zero is conclusive on its own. */
-    if (c.purchases > 0 && c.purchases < RULES.confidence.minOrdersToCut) {
+    /* ---- THE 3-DAY LOOK-BACK (SOP: "every night, 3-day POOLED ROAS") ----
+       The day was unprofitable. Before any money moves, ask the last three
+       closed days pooled — sum the revenue, sum the spend, then divide —
+       whether that day was the campaign or just the weather. "One bad day
+       inside a good week is a hold, not a cut." */
+    const window = trailingRoas(c.history, RULES.descale.lookbackDays);
+    const trail = window && window.days >= RULES.descale.lookbackMinDays ? window : null;
+    const capNote = trail && trail.cappedDays
+      ? [`${trail.cappedDays} runaway day(s) in the window were counted at twice the median day's spend, so one oversized budget cannot outvote the rest (uncapped the window reads ${trail.rawRoas.toFixed(2)}).`]
+      : [];
+
+    if (trail && trail.roas >= ber) {
+      return build('HOLD', c, {
+        headline: 'Bad day, good week — hold the budget',
+        newBudget: c.budget,
+        reasons: [
+          `Yesterday closed at ROAS ${c.roas.toFixed(2)}, under break-even ${ber.toFixed(2)}.`,
+          `But the last ${trail.days} closed days pooled together are ROAS ${trail.roas.toFixed(2)} on ${money(trail.spend, ctx.currency)} — still above break-even.`,
+          'One day is a handful of purchases. That is noise, not a trend. Leave the budget alone and read it again tomorrow.'
+        ],
+        rule: 'SOP: 3-day pooled ROAS decides. Day under BER but window above BER → HOLD, do not descale.'
+      }, f, margin, ber, notes.concat(capNote, creativeNote(c)), ctx);
+    }
+
+    /* Sitting on the line: not profitable, but not far enough under for a
+       40% cut to be the proportionate answer. */
+    if (trail && trail.roas >= ber * (1 - RULES.descale.holdBandPct / 100)) {
+      const shortBy = round1((1 - trail.roas / ber) * 100);
+      return build('HOLD', c, {
+        headline: 'On the line — hold and watch',
+        newBudget: c.budget,
+        reasons: [
+          `The last ${trail.days} closed days pooled are ROAS ${trail.roas.toFixed(2)} against break-even ${ber.toFixed(2)} — short by ${shortBy}%.`,
+          `That is inside the ${RULES.descale.holdBandPct}% band where a day's noise is bigger than the gap. A 40% cut is a large move to make on a difference this small.`,
+          'Leave it. If it is still under tomorrow, the gap will have widened and the cut becomes the right call.'
+        ],
+        rule: `3-day window within ${RULES.descale.holdBandPct}% of break-even → HOLD, not descale.`
+      }, f, margin, ber, notes.concat(capNote, creativeNote(c)), ctx);
+    }
+
+    /* With no window to appeal to, the day stands alone — and a day on a
+       handful of orders is not a sample. Zero orders never blocks a cut. */
+    if (!trail && c.purchases > 0 && c.purchases < RULES.confidence.minOrdersToCut) {
       return build('HOLD', c, {
         headline: 'Too few orders to cut on',
         newBudget: c.budget,
         reasons: [
           `ROAS ${c.roas.toFixed(2)} is under break-even ${ber.toFixed(2)}, but it rests on ${c.purchases} order${c.purchases === 1 ? '' : 's'}.`,
           interval ? `That puts the real figure somewhere between ${interval.lo} and ${interval.hi} — a range wide enough to contain a perfectly healthy campaign.` : '',
-          `Cutting needs ${RULES.confidence.minOrdersToCut} orders in the window. Leave it, or widen the window to three days and look again.`
+          `Not enough closed history for a 3-day window yet, and cutting on one day needs ${RULES.confidence.minOrdersToCut} orders. Read it again tomorrow.`
         ].filter(Boolean),
-        rule: `A descale needs at least ${RULES.confidence.minOrdersToCut} orders behind it`
+        rule: `A descale needs a 3-day window or at least ${RULES.confidence.minOrdersToCut} orders behind it`
       }, f, margin, ber, notes, ctx);
     }
 
-    const superBad = c.roas < ber * RULES.descale.superUnprofitableRatio && unprofitableStreak >= 2;
+    const judged = trail ? trail.roas : c.roas;
+    const superBad = judged < ber * RULES.descale.superUnprofitableRatio && unprofitableStreak >= 2;
     const pct = superBad ? RULES.descale.hardDescalePct : RULES.descale.pct;
+
+    /* ---- THE BUDGET FLOOR: below ~€25 per live ad set, ad sets stop
+       collecting enough conversions to stay optimised. */
+    const liveAdsets = Math.max(1, c.adsetCount || 1);
+    const floor = liveAdsets * RULES.budgetFloor.perAdset;
+    const wanted = c.budget * (1 - pct / 100);
+    const clamped = wanted < floor && c.budget > floor;
+    const newBudget = clamped ? floor : wanted;
+    const floorNotes = [];
+    if (c.budget >= RULES.budgetFloor.loadedBudget && liveAdsets > 1) {
+      floorNotes.push(`This campaign is carrying ${money(c.budget, ctx.currency)}/day across ${liveAdsets} ad sets. Cutting ${pct}% starves all of them at once. Trim or consolidate the weakest ad set FIRST, then take the budget down — otherwise delivery destabilises and tomorrow's number tells you nothing.`);
+    }
+    if (clamped) {
+      floorNotes.push(`A straight −${pct}% would land on ${money(wanted, ctx.currency)}, under the ${money(floor, ctx.currency)} floor for ${liveAdsets} live ad set${liveAdsets > 1 ? 's' : ''} (${money(RULES.budgetFloor.perAdset, ctx.currency)} each). Held at the floor instead. If it needs to go lower than this, cut ad sets, not the budget.`);
+    }
+
     return build('DESCALE', c, {
-      headline: `Descale −${pct}%`,
-      newBudget: c.budget * (1 - pct / 100),
+      headline: clamped ? `Descale to the floor — ${money(newBudget, ctx.currency)}` : `Descale −${pct}%`,
+      newBudget,
       reasons: [
         `ROAS ${c.roas.toFixed(2)} is below break-even ${ber.toFixed(2)} (margin ${margin}%).`,
+        trail
+          ? `The last ${trail.days} closed days pooled are ROAS ${trail.roas.toFixed(2)} on ${money(trail.spend, ctx.currency)} — also under break-even, so this is the campaign, not one bad day.`
+          : 'Not enough closed history for a 3-day window yet, so the day stands on its own.',
         superBad
           ? 'Deeply unprofitable and never consistent — cut harder than the standard 40%.'
-          : 'Cut 40% and let it re-optimise tomorrow.',
+          : `Cut ${pct}% and let it re-optimise tomorrow.`,
         unprofitableStreak >= 1 ? `Unprofitable ${unprofitableStreak} day(s) running. One more and it dies.` : ''
       ].filter(Boolean),
-      rule: 'ROAS < BER (unprofitable) → DESCALE WITH 40%, let it optimize the next day'
-    }, f, margin, ber, notes.concat(unverifiedCutNote), ctx);
+      rule: 'SOP: day AND 3-day pooled window both under BER → DESCALE 40%. The window makes the cut, not the day.'
+    }, f, margin, ber, notes.concat(capNote, floorNotes, unverifiedCutNote), ctx);
   }
 
   /* A scale the ladder earned but the revenue cannot justify. Shown as a HOLD
@@ -1625,6 +1753,121 @@
     return streak;
   }
 
+  /* Trailing ROAS over the last `days` CLOSED days with spend.
+
+     Pooled, never an average of daily ratios. A €12 day and a €300 day are
+     not two equal opinions: averaging their ROAS lets the small day shout.
+     Sum the money, then divide — that is the ROAS he actually got.
+
+     Zero-spend days are skipped rather than counted as zeros; a day the
+     campaign was off is not evidence about the creative or the offer.
+     Returns null when there is not enough history to say anything. */
+  function trailingRoas(history, days) {
+    if (!Array.isArray(history) || !(days > 0)) return null;
+
+    const picked = [];
+    for (let i = history.length - 1; i >= 0 && picked.length < days; i--) {
+      if (num(history[i].spend) > 0) picked.push(history[i]);
+    }
+    if (!picked.length) return null;
+
+    /* ---- THE OUTLIER CAP ------------------------------------------------
+       Pooling is right: sum the money, then divide, so a €12 day cannot
+       shout as loudly as a €300 one. But it has a mirror failure nobody
+       hit until a €3,000 budget went in by mistake.
+
+       On 11 Oct the account spent €4,184 against a normal €1,100. That one
+       day was 65% of the three-day window, so the "3-day look-back" was
+       really one day wearing a trenchcoat, and it marked four profitable
+       campaigns for a 40% cut.
+
+       A day far outside the normal range is not a bigger version of the
+       same experiment — it is a different one. Four times the budget buys
+       much colder audience, so its ROAS describes that day's reach, not the
+       offer. It still gets a vote; it does not get to outvote the week.
+
+       So each day's weight is capped at a multiple of the MEDIAN day. The
+       median is used rather than the mean because the outlier would drag a
+       mean upwards and quietly raise its own ceiling. Revenue and orders
+       scale by the same factor, so the day keeps its ROAS and its basket
+       size — only its loudness is reduced. */
+    const med = median(picked.map(d => num(d.spend)));
+    const cap = med > 0 ? med * RULES.descale.dayWeightCap : 0;
+
+    let spend = 0, revenue = 0, purchases = 0, rawSpend = 0, rawRevenue = 0, capped = 0;
+    for (const d of picked) {
+      const s = num(d.spend);
+      const w = (cap > 0 && s > cap) ? cap / s : 1;
+      if (w < 1) capped++;
+      spend += s * w;
+      revenue += num(d.revenue) * w;
+      // Orders ride along so a caller can work out a basket size over the
+      // same window. Older history rows may not carry them; those sum to 0,
+      // and a caller that needs orders checks for 0 rather than assuming.
+      purchases += num(d.purchases) * w;
+      rawSpend += s;
+      rawRevenue += num(d.revenue);
+    }
+    if (spend <= 0) return null;
+
+    return {
+      roas: revenue / spend,
+      spend, revenue, purchases, days: picked.length,
+      // What it would have said without the cap, and how many days were
+      // turned down. A verdict that hinges on this should be able to say so.
+      cappedDays: capped,
+      rawRoas: rawSpend > 0 ? rawRevenue / rawSpend : 0,
+      rawSpend
+    };
+  }
+
+  /* Did this campaign actually get scaled up over the weekend?
+
+     Read from the spend, because a surf applied by hand in Ads Manager
+     never reaches the action log. The most recent closed days are compared
+     against the quieter run before them, both as medians so one heavy day
+     on either side cannot decide it.
+
+     A surf is a multiplication — ×5 or ×10 in the sheet — so the bar is set
+     well above ordinary daily drift: nothing under half as much again
+     counts, and a campaign simply having a busy Saturday does not. */
+  function weekendScaleUp(history) {
+    if (!Array.isArray(history)) return false;
+    const spends = history.map(d => num(d.spend)).filter(s => s > 0);
+    if (spends.length < RULES.weekend.scaleUpMinDays) return false;
+    const recent = spends.slice(-RULES.weekend.scaleUpRecentDays);
+    const before = spends.slice(-(RULES.weekend.scaleUpRecentDays + RULES.weekend.scaleUpBaseDays),
+                                -RULES.weekend.scaleUpRecentDays);
+    if (!recent.length || !before.length) return false;
+    const base = median(before);
+    if (base <= 0) return false;
+    return median(recent) / base >= RULES.weekend.scaleUpRatio;
+  }
+
+  /* Break-even CPA against the real CPA, over whatever window it is handed —
+     pass it trailingRoas(history, 7) so a half-finished day cannot read as a loss. */
+  function cpaPicture(c, grossMargin) {
+    const spend = num(c.spend), purchases = num(c.purchases), revenue = num(c.revenue);
+    const aov = purchases > 0 ? revenue / purchases : 0;
+    const cpa = purchases > 0 ? spend / purchases : null;
+    const maxCPA = aov > 0 && grossMargin > 0 ? aov * grossMargin : null;
+    return {
+      cpa: cpa === null ? null : round2(cpa),
+      aov: round2(aov),
+      maxCPA: maxCPA === null ? null : round2(maxCPA),
+      // Positive = room to spend more per customer. Negative = losing money.
+      headroomPct: (cpa !== null && maxCPA) ? round1(((maxCPA - cpa) / maxCPA) * 100) : null,
+      profit: maxCPA !== null ? round2((maxCPA - cpa) * purchases) : null
+    };
+  }
+
+  function median(values) {
+    const a = (values || []).filter(v => isFinite(v)).slice().sort((x, y) => x - y);
+    if (!a.length) return 0;
+    const m = Math.floor(a.length / 2);
+    return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+  }
+
   function countProfitableStreak(history, ber) {
     if (!Array.isArray(history) || !ber) return 0;
     let streak = 0;
@@ -1659,6 +1902,7 @@
       descaleCount: num(c.descaleCount),
       profitableStreak: num(c.profitableStreak),
       surfedRecently: !!c.surfedRecently,
+      adsetCount: Math.max(1, num(c.adsetCount) || 1),
       learning: !!c.learning,
       accountId: c.accountId || '',
       accountName: c.accountName || ''
@@ -1741,6 +1985,7 @@
     campaignDelivery, accountHealth, breakdown, reviewReason, spendCurve, applyCeiling,
     countUnprofitableStreak, countProfitableStreak, money, tonightPlan,
     revenueVerified, scalingLocked, marginLabel, refundCushion, windowAgreement,
-    roasInterval, ordersNeeded, provenAbove, weekendLift, surfPctFromLift
+    roasInterval, ordersNeeded, provenAbove, weekendLift, surfPctFromLift,
+    trailingRoas, weekendScaleUp, cpaPicture
   };
 });

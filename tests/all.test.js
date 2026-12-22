@@ -108,7 +108,10 @@ check('a small single-ad-set campaign takes the full cut', v5.budgetTo, 36);
 check('and gets no floor noise', /floor/.test(v5.notes.join(' ')), false);
 
 /* ---------- 5. nothing above the descale path moved ------------------- */
-const winner = camp({ spend: 100, revenue: 300, history: [d(100, 300), d(100, 290)] });
+/* 30 orders: since v4 (8 Nov) a scale needs the ROAS proven above break-even,
+   which 4 orders cannot do. The point here is only that the look-back did not
+   touch the scale path. */
+const winner = camp({ spend: 100, revenue: 300, purchases: 30, history: [d(100, 300), d(100, 290)] });
 check('a profitable campaign still scales', VE.verdict(winner, CTX).code, 'SCALE');
 const day1Loser = camp({ daysLive: 1, spend: 45, revenue: 20, history: [] });
 check('a day-1 loser is still killed outright', VE.verdict(day1Loser, CTX).code, 'KILL');
@@ -119,7 +122,8 @@ const twiceDescaled = camp({
 check('two descales and still losing is still a kill', VE.verdict(twiceDescaled, CTX).code, 'KILL');
 
 /* ---------- 6. thin history: the day stands alone -------------------- */
-const brandNew = camp({ daysLive: 2, spend: 100, revenue: 80, history: [d(100, 80)] });
+/* 10 orders: with no window, v4's order gate holds a cut on fewer than 8. */
+const brandNew = camp({ daysLive: 2, spend: 100, revenue: 80, purchases: 10, history: [d(100, 80)] });
 const v6 = VE.verdict(brandNew, CTX);
 check('with only one closed day there is no window to appeal to', v6.code, 'DESCALE');
 check('and it admits that', /Not enough closed history/.test(v6.reasons.join(' ')), true);
@@ -262,84 +266,20 @@ check('a campaign at half break-even is cut, not held',
   VE.verdict(camp(1.52, [[100,0.7],[100,0.6],[100,0.66]], 100), ctx(1.52)).code, 'DESCALE');
 
 /* ---------- 3. nothing above the descale path moved ------------------- */
+/* 40 orders so the v4 confidence gate is satisfied; the window is not in play. */
 check('a profitable campaign still scales',
-  VE.verdict(camp(1.67, [[484,1.54],[279,2.43],[248,2.55]], 250), ctx(1.67)).code, 'SCALE');
+  VE.verdict(Object.assign(camp(1.67, [[484,1.54],[279,2.43],[248,2.55]], 250), { purchases: 40 }), ctx(1.67)).code, 'SCALE');
 
 
   __report('noisewindow', pass, fail);
 })();
 
-/* ===== creativeslide =================================================== */
-(() => {
-/* The sustained-CTR-slide route to "worn", written from 17 Oct 2026 when the
-   engine called every campaign fresh while four of them had lost a third of
-   their click-through over two clean weeks.
-
-   Frequency was the only gate. On a rising budget Meta keeps finding NEW
-   people, so frequency sits near 1.1 while the creative burns out across the
-   market — DermaGleit was at frequency 1.03 with CTR down 34%.          */
-const VE = require('../rules.js');
-let pass = 0, fail = 0;
-function check(label, got, want) {
-  const ok = JSON.stringify(got) === JSON.stringify(want);
-  if (ok) pass++; else { fail++; console.log(`  FAIL ${label}\n    got  ${JSON.stringify(got)}\n    want ${JSON.stringify(want)}`); }
-}
-/* Build a history from real daily CTR/CPM series. */
-const hist = (ctrs, cpms, freq) => ctrs.map((ctr, i) => ({
-  date: '2026-10-' + String(i + 1).padStart(2, '0'),
-  spend: 200, revenue: 300, purchases: 8,
-  ctr, cpm: cpms[i], frequency: freq
-}));
-const health = (ctrs, cpms, freq) =>
-  VE.creativeHealth({ history: hist(ctrs, cpms, freq), frequency: freq, ctr: ctrs[ctrs.length-1], cpm: cpms[cpms.length-1], adStats: [] });
-
-/* ---------- AtemFrei: the case that was invisible --------------------- */
-const atem = health(
-  [4.10,3.70,3.98,3.70,3.23,3.32,3.14,2.93,2.87,3.25,2.96,2.80,2.71,2.61],
-  [21.2,20.0,21.2,24.0,24.5,22.6,22.0,22.1,25.7,28.5,29.9,27.7,30.3,28.9],
-  1.58);
-check('a sustained CTR slide is now worn, at frequency 1.58', atem.state, 'worn');
-check('and the card says the market is tiring, not the same people',
-  /market is tiring/.test(atem.detail), true);
-check('the slide is reported with the share of days below baseline',
-  /slide, with 100% of recent days below/.test(atem.signals.join(' ')), true);
-
-/* ---------- LidLux: healthy, must stay fresh -------------------------- */
-const lidlux = health(
-  [3.97,4.07,4.15,3.88,3.84,3.66,3.97,3.90,3.87,3.77,4.21,3.77,3.41,3.80],
-  [26.0,30.5,26.9,32.1,34.3,33.5,29.9,29.9,30.5,28.8,32.2,35.0,35.8,34.3],
-  1.21);
-check('a flat CTR line stays fresh', lidlux.state, 'fresh');
-
-/* ---------- Serana: CTR RISING, must stay fresh ---------------------- */
-const serana = health(
-  [5.37,6.11,8.57,6.48,4.82,3.79,7.72,4.55,8.08,7.96,6.44,6.56],
-  [66.9,56.9,50.6,46.3,39.9,46.2,57.6,50.8,66.1,58.9,52.7,71.4],
-  1.12);
-check('a rising CTR is never worn, however noisy', serana.state, 'fresh');
-
-/* ---------- THE OLD REGRESSION: one scaled day must stay silent ------- */
-const steady = Array(13).fill(4.0).concat([2.9]);
-const flatCpm = Array(14).fill(25);
-check('one odd day at the end does not convict', health(steady, flatCpm, 1.36).state, 'fresh');
-
-/* ---------- a spike that recovered is not a slide -------------------- */
-/* Drops hard mid-window then comes back: the share test rejects it. */
-const recovered = [4.0,4.0,4.1,3.9,2.5,2.4,2.6,2.5,4.0,4.1,3.9,4.0,4.1,4.0];
-check('a dip that recovered is not a sustained slide', health(recovered, flatCpm, 1.3).state, 'fresh');
-
-/* ---------- too short a run cannot claim a trend --------------------- */
-const short = [4.0,3.8,3.2,2.9,2.6,2.4,2.2];
-check('seven days is not enough for the slide test',
-  ['fresh','new'].includes(health(short, Array(7).fill(25), 1.2).state), true);
-
-/* ---------- frequency still convicts on its own ---------------------- */
-check('frequency past the fatigue line is still worn by itself',
-  health(Array(14).fill(4.0), flatCpm, 2.7).state, 'worn');
-
-
-  __report('creativeslide', pass, fail);
-})();
+/* ===== creativeslide ===================================================
+   Retired 22 Dec 2026. This suite tested VE.creativeHealth, which v4 (8 Nov)
+   replaced with the creative desk's freshness check in creative.js (CTR drop
+   over the last days, frequency, cadence). The function no longer exists, so
+   the suite crashed the whole run. A two-week CTR-slide signal could be added
+   to CD.freshness later; until then the cases are kept in git history. */
 
 /* ===== sundaypullback ================================================== */
 (() => {
